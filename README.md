@@ -86,6 +86,26 @@ cost in the GPU trace (depth-only draws, about a sixth of the frame), so they
 are the first settings to lower. Azimuth 1.0.2 also does much less of its own
 work per frame, which helps with stutter but not with the GPU limit.
 
+## ROG Ally and Steam Deck (x86_64)
+
+Azimuth needs nothing from this repository on x86_64 handhelds with SteamOS:
+RADV offers heaps over existing memory. When a game stutters or its sound
+crackles there, run `scripts/ally-sample.py` over SSH during a race. It logs
+CPU per core and per Azimuth thread, CPU and GPU clocks, GPU load, APU power,
+RAM and swap for two minutes, then prints a summary with hints:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ken5998/azimuth-arm64/main/scripts/ally-sample.py | python3 - 120
+```
+
+On a ROG Ally, Forza Horizon 3 at 720p and Low crackled and stuttered with
+the TDP limit at 10 W. The APU sat at the limit, the GPU stayed at its
+lowest clock (800 MHz) and the game's main thread, worker and audio threads
+ran out of CPU. Forza Horizon 2 fits in 10 W; Forza Horizon 3 needs more,
+about 18 W, which a per-game profile in Steam's quick access menu can give it
+alone. Azimuth also keeps the console's 4x MSAA on the Low preset; set
+Antialiasing to Off to spare the GPU.
+
 ## What is here
 
 | Path | What it does |
