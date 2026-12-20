@@ -92,6 +92,37 @@ def gpu_mhz():
     return None
 
 
+def power_cap_w():
+    """Sustained APU power limit: amdgpu's cap, else the ASUS PPT (what SteamOS's TDP slider sets on the Ally)."""
+    if GPU_HW:
+        v = to_int(read(GPU_HW + "/power1_cap"))
+        if v:
+            return v / 1e6, "amdgpu power1_cap"
+    for f in glob.glob("/sys/class/firmware-attributes/*/attributes/ppt_pl1_spl/current_value"):
+        v = to_int(read(f))
+        if v:
+            return float(v), "asus ppt_pl1_spl"
+    return None, None
+
+
+def sclk_levels():
+    out = []
+    for line in read(GPU + "/pp_dpm_sclk").splitlines() if GPU else []:
+        v = to_int(line.split(":")[1].lower().replace("mhz", "").replace("*", "")) if ":" in line else None
+        if v:
+            out.append(v)
+    return out
+
+
+def azimuth_settings(adir):
+    log = os.path.join(adir or "", "data", "logs", "azimuth.log")
+    last = ""
+    for line in read(log).splitlines():
+        if " settings: " in line:
+            last = line.split(" settings: ", 1)[1]
+    return last
+
+
 def temp(hw, f="temp1_input"):
     v = to_int(read(f"{hw}/{f}")) if hw else None
     return v / 1000 if v is not None else None
@@ -238,10 +269,8 @@ def static_info(pids, adir):
         if prof:
             w(f"gpu power profile: {prof[0].strip()}")
         w("gpu sclk levels: " + " | ".join(l.strip() for l in read(GPU + "/pp_dpm_sclk").splitlines()))
-    if GPU_HW:
-        cap = to_int(read(GPU_HW + "/power1_cap"))
-        capmax = to_int(read(GPU_HW + "/power1_cap_max"))
-        w(f"apu power cap (amdgpu power1_cap): {cap / 1e6 if cap else '?'} W (max {capmax / 1e6 if capmax else '?'} W)")
+    cap, src = power_cap_w()
+    w(f"apu power cap: {cap if cap else '?'} W ({src or 'not exposed'})")
     for f in sorted(glob.glob("/sys/devices/platform/asus-nb-wmi/ppt_*") +
                     glob.glob("/sys/class/firmware-attributes/*/attributes/ppt_*/current_value") +
                     glob.glob("/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy")):
@@ -275,7 +304,7 @@ def audio_info():
 
 
 def pw_top():
-    out = run(["pw-top", "-b", "-n", "2"], timeout=8)
+    out = run(["pw-top", "-b", "-n", "2"], timeout=12)
     return out
 
 
@@ -405,7 +434,7 @@ def main():
         f.write("\n$ pw-top -b -n 2 (end)\n" + pw_top() + "\n")
     copy_azimuth_files(adir)
 
-    summary = summarize(rows, usage, peak, pegged)
+    summary = summarize(rows, usage, peak, pegged, azimuth_settings(adir))
     with open(os.path.join(OUT, "summary.txt"), "w") as f:
         f.write(summary)
     tar = OUT + ".tar.gz"
@@ -423,16 +452,17 @@ def stats(rows, key):
     return dict(avg=statistics.mean(vals), min=vals[0], max=vals[-1], p95=vals[int(0.95 * (len(vals) - 1))])
 
 
-def summarize(rows, usage, peak, pegged):
+def summarize(rows, usage, peak, pegged, settings=""):
     L = []
     w = L.append
     m = meminfo()
     w("==== Azimuth sample summary ====")
     w(f"samples {len(rows)} over {rows[-1]['t'] if rows else 0:.0f} s")
     w(f"ram {m.get('MemTotal', 0) // 1024} MB, vram carve-out {vram_mb('vram_total')} MB, swap total {m.get('SwapTotal', 0) // 1024} MB")
-    if GPU_HW:
-        cap = to_int(read(GPU_HW + "/power1_cap"))
-        w(f"apu power cap {cap / 1e6 if cap else '?'} W")
+    cap, src = power_cap_w()
+    w(f"apu power cap {cap if cap else '?'} W ({src or 'not exposed'})")
+    if settings:
+        w(f"azimuth: {settings[:400]}")
     if not rows:
         return "\n".join(L) + "\n"
 
@@ -465,13 +495,13 @@ def summarize(rows, usage, peak, pegged):
 
     hints = []
     n = len(rows)
-    swin = sum(r["swin"] for r in rows) * INTERVAL
+    swin = stats(rows, "swin")
     avail = stats(rows, "avail")
-    if swin > 2000 or (avail and avail["min"] < 700):
-        hints.append("MEMORY: the game swaps or RAM runs out -> stutter and audio drops. "
+    if (swin and swin["p95"] > 1000) or (avail and avail["min"] < 700):
+        hints.append("MEMORY: the game swaps hard or RAM runs out -> stutter and audio drops. "
                      "Lower the UMA/VRAM carve-out in BIOS, close other apps, check swap.")
     azmaj = stats(rows, "azmajf")
-    if azmaj and azmaj["p95"] > 200:
+    if azmaj and azmaj["p95"] > 1000:
         hints.append("PAGE FAULTS: Azimuth keeps reading from disk/swap (major faults).")
     for pct, name, k in usage[:6]:
         if pegged.get(k, 0) > 0.3 * n:
@@ -482,10 +512,15 @@ def summarize(rows, usage, peak, pegged):
         hints.append("GPU: busy above 90% on average -> GPU bound, lower resolution/settings or raise TDP.")
     mh = stats(rows, "mhz")
     pw = stats(rows, "power")
-    if GPU_HW and pw:
-        cap = to_int(read(GPU_HW + "/power1_cap"))
-        if cap and pw["avg"] > 0.9 * cap / 1e6:
-            hints.append(f"POWER: APU at its {cap / 1e6:.0f} W cap -> raise the TDP limit.")
+    if cap and pw and pw["avg"] > 0.9 * cap:
+        hints.append(f"POWER: APU at its {cap:.0f} W limit the whole time -> raise the TDP limit "
+                     f"(Steam quick menu > Performance).")
+    gm = stats(rows, "gmhz")
+    levels = sclk_levels()
+    if gm and levels and gm["p95"] <= levels[0] and g and g["avg"] > 60:
+        hints.append(f"GPU CLOCK: stuck at its lowest level ({levels[0]} MHz of {levels[-1]}) while busy -> power limit.")
+    if "anti-aliasing 4x" in settings or "anti-aliasing 2x" in settings:
+        hints.append("MSAA is on (Azimuth > Antialiasing); Off saves a lot of GPU at 720p.")
     if mh and mh["avg"] < 2200:
         hints.append(f"CPU CLOCK: average {mh['avg']:.0f} MHz is low for a Zen 4 -> TDP or power profile limits it.")
     w("hints:" if hints else "hints: nothing obvious; send the .tar.gz")
